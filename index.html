@@ -227,6 +227,12 @@
       </div>
       <section id="listSection"></section>
 
+      <section class="install" id="syncSection">
+        <h2>Sincronizar celular e PC</h2>
+        <p id="syncStatus">Entre com sua conta Google para os registros aparecerem iguais no celular e no computador.</p>
+        <button type="button" class="btn-install" id="syncLoginBtn">Entrar com Google</button>
+        <button type="button" class="btn-soft" id="syncLogoutBtn" hidden>Sair da conta</button>
+      </section>
       <section class="install" id="installSection">
         <h2>Instalar no celular</h2>
         <p>Depois de publicar esta página no GitHub Pages, abra o link publicado no celular e instale o aplicativo:</p>
@@ -1607,5 +1613,137 @@
       setInterval(tick, 1000);
     </script>
   <p style="text-align:center;padding:16px"><a href="politica-de-privacidade.html" style="color:inherit;opacity:.7">Política de Privacidade</a></p>
-</body>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+    <script>
+      // ===== Sincronização com login Google (Firebase) =====
+      // A configuração abaixo é preenchida com os dados do projeto Firebase.
+      var FIREBASE_CONFIG = {
+        apiKey: "AIzaSyAhbxIs5v9NBnLxix77tKWxo_yVc-G-L4o",
+        authDomain: "folha-de-ponto-ea0bb.firebaseapp.com",
+        projectId: "folha-de-ponto-ea0bb",
+        storageBucket: "folha-de-ponto-ea0bb.firebasestorage.app",
+        messagingSenderId: "511315576710",
+        appId: "1:511315576710:web:c2c5724fccf53ac1da0e07"
+      };
+      (function () {
+        var statusEl = document.getElementById("syncStatus");
+        var loginBtn = document.getElementById("syncLoginBtn");
+        var logoutBtn = document.getElementById("syncLogoutBtn");
+        if (FIREBASE_CONFIG.apiKey === "COLE_AQUI") {
+          statusEl.textContent = "Sincronização aguardando a configuração da conta Google.";
+          loginBtn.disabled = true;
+          return;
+        }
+        firebase.initializeApp(FIREBASE_CONFIG);
+        var auth = firebase.auth();
+        var firestore = firebase.firestore();
+        var META_KEY = "folha-de-ponto-sync-meta";
+        var currentUser = null;
+        var pushTimer = null;
+        var applyingRemote = false;
+
+        function meta() {
+          try { return JSON.parse(localStorage.getItem(META_KEY)) || {}; } catch (e) { return {}; }
+        }
+        function setMeta(updatedAt) {
+          try { localStorage.setItem(META_KEY, JSON.stringify({ updatedAt: updatedAt })); } catch (e) {}
+        }
+        function docRef() {
+          return firestore.collection("usuarios").doc(currentUser.uid);
+        }
+        function push() {
+          if (!currentUser) return;
+          var updatedAt = Date.now();
+          setMeta(updatedAt);
+          docRef().set({ dados: JSON.stringify(db), atualizadoEm: updatedAt })
+            .then(function () { statusEl.textContent = "Sincronizado com " + currentUser.email + "."; })
+            .catch(function () { statusEl.textContent = "Sem internet agora. Sincroniza sozinho quando voltar."; });
+        }
+        function schedulePush() {
+          if (!currentUser || applyingRemote) return;
+          clearTimeout(pushTimer);
+          pushTimer = setTimeout(push, 800);
+        }
+        // Toda gravação local agenda o envio para a conta.
+        var originalSaveDb = saveDb;
+        saveDb = function () { originalSaveDb(); schedulePush(); };
+
+        function isEmptyDb(d) {
+          return !d || ((d.records || []).length === 0 && (d.payments || []).length === 0);
+        }
+        function mergeById(localList, remoteList) {
+          var byId = {};
+          (localList || []).forEach(function (item) { if (item && item.id) byId[item.id] = item; });
+          (remoteList || []).forEach(function (item) { if (item && item.id) byId[item.id] = item; });
+          return Object.keys(byId).map(function (id) { return byId[id]; });
+        }
+        function applyRemote(remote) {
+          if (!remote || !remote.dados) return false;
+          var localUpdated = meta().updatedAt || 0;
+          if ((remote.atualizadoEm || 0) <= localUpdated) return false;
+          try {
+            var parsed = JSON.parse(remote.dados);
+            if (!Array.isArray(parsed.records) || !Array.isArray(parsed.payments)) return false;
+            // Nunca deixar uma conta vazia apagar registros que já existem neste aparelho.
+            // Ex.: entrar primeiro no PC vazio e depois no celular com os pontos anotados.
+            if (!localUpdated && isEmptyDb(parsed) && !isEmptyDb(db)) return false;
+            var needsPushBack = false;
+            // Na primeira sincronização deste aparelho, junta o que já existia dos dois
+            // lados em vez de um lado apagar o outro.
+            if (!localUpdated && !isEmptyDb(db) && !isEmptyDb(parsed)) {
+              var merged = {
+                records: mergeById(db.records, parsed.records),
+                payments: mergeById(db.payments, parsed.payments)
+              };
+              needsPushBack = JSON.stringify(merged) !== JSON.stringify(parsed);
+              parsed = merged;
+            }
+            applyingRemote = true;
+            db = parsed;
+            originalSaveDb();
+            setMeta(remote.atualizadoEm);
+            render();
+            applyingRemote = false;
+            if (needsPushBack) push();
+            return true;
+          } catch (e) { applyingRemote = false; return false; }
+        }
+
+        auth.onAuthStateChanged(function (user) {
+          currentUser = user;
+          loginBtn.hidden = !!user;
+          logoutBtn.hidden = !user;
+          if (!user) {
+            statusEl.textContent = "Entre com sua conta Google para os registros aparecerem iguais no celular e no computador.";
+            return;
+          }
+          statusEl.textContent = "Conectado como " + user.email + ". Sincronizando...";
+          docRef().get().then(function (snap) {
+            var remote = snap.exists ? snap.data() : null;
+            if (!applyRemote(remote)) push();
+            else statusEl.textContent = "Sincronizado com " + user.email + ".";
+            // Escuta mudanças feitas em outro aparelho.
+            docRef().onSnapshot(function (s) {
+              if (s.exists && applyRemote(s.data())) {
+                statusEl.textContent = "Atualizado de outro aparelho. Sincronizado com " + user.email + ".";
+              }
+            });
+          }).catch(function () {
+            statusEl.textContent = "Não consegui sincronizar agora. Confira a internet e reabra o aplicativo.";
+          });
+        });
+
+        loginBtn.addEventListener("click", function () {
+          var provider = new firebase.auth.GoogleAuthProvider();
+          auth.signInWithPopup(provider).catch(function () {
+            // No celular instalado, a janela pode ser bloqueada: usa redirecionamento.
+            auth.signInWithRedirect(provider);
+          });
+        });
+        logoutBtn.addEventListener("click", function () { auth.signOut(); });
+      })();
+    </script>
+  </body>
 </html>
